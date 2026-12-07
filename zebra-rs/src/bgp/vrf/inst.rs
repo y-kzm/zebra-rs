@@ -166,6 +166,10 @@ pub struct BgpVrf {
     /// is resolved against ([`Self::update_source_resolve`]). Not
     /// [`Self::interface_addrs`], which stays empty.
     pub source_interfaces: super::super::update_source::SourceInterfaces,
+    /// This VRF's directly-connected subnets, from the RIB's address
+    /// events. Gives the egress interface of a CE next-hop for the
+    /// local intra-router leak (`BgpGlobalMsg::Export::egress`).
+    pub connected_subnets: super::super::connected::ConnectedSubnets,
     /// Resolved transport for the current best-path *winner* of each
     /// imported VPN prefix. Refreshed from [`Self::import_transport_v4`]
     /// (the per-origin-RD store) whenever an import or withdraw-import
@@ -199,6 +203,14 @@ pub struct BgpVrf {
         (ipnet::Ipv4Net, bgp_packet::RouteDistinguisher, ImportSource),
         Vec<crate::rib::nht::ResolvedNexthop>,
     >,
+    /// Egress PE of each imported IPv4 route — its next-hop *before*
+    /// the import rewrites it to self — keyed like
+    /// `import_transport_v4`. Colour steering looks the PE up in the
+    /// per-algo table to pick the Flex-Algo transport.
+    pub import_pe_v4: std::collections::BTreeMap<
+        (ipnet::Ipv4Net, bgp_packet::RouteDistinguisher, ImportSource),
+        std::net::Ipv4Addr,
+    >,
     pub import_transport_v6: std::collections::BTreeMap<
         (ipnet::Ipv6Net, bgp_packet::RouteDistinguisher, ImportSource),
         Vec<crate::rib::nht::ResolvedNexthop>,
@@ -211,6 +223,13 @@ pub struct BgpVrf {
     /// SID. Empty until the first snapshot arrives.
     pub color_policy: super::super::color_policy::ColorPolicy,
     pub flex_algo_srv6_routes: super::super::color_policy::FlexAlgoSrv6Shadow,
+    /// Per-algo IPv4 SR-MPLS table mirrored the same way, so an imported
+    /// SR-MPLS L3VPN route whose Color binds to a Flex-Algo is installed
+    /// on that algo's path to the egress PE.
+    pub flex_algo_routes: std::collections::BTreeMap<
+        u8,
+        prefix_trie::PrefixMap<ipnet::Ipv4Net, crate::rib::api::FlexAlgoNexthop>,
+    >,
     /// Sender toward the policy actor, set by
     /// [`Self::subscribe_policy`] at spawn. `None` in unit tests that
     /// build a `BgpVrf` directly, which simply means their peers never
@@ -385,6 +404,10 @@ pub struct VrfExporter {
     /// the routes it imports. An ordinary VRF never does (see
     /// [`vrf_export_best_v4`]).
     pub reexport_imports: bool,
+    /// Snapshot of this VRF's directly-connected subnets, used to find
+    /// the egress interface of an exported route's next-hop for the
+    /// local intra-router leak (see `BgpGlobalMsg::Export::egress`).
+    pub connected: super::super::connected::ConnectedSubnets,
 }
 
 /// Send a `BgpGlobalMsg::Export` for `prefix` carrying the
@@ -409,11 +432,21 @@ fn attr_without_route_targets(attr: &bgp_packet::BgpAttr) -> bgp_packet::BgpAttr
 }
 
 pub fn vrf_emit_export(exporter: &VrfExporter, prefix: ipnet::Ipv4Net, attr: &bgp_packet::BgpAttr) {
+    // Local intra-router leak: where this VRF itself forwards the route
+    // (a directly-connected CE next-hop and its interface).
+    let egress = match attr.nexthop {
+        Some(bgp_packet::BgpNexthop::Ipv4(nh)) if !nh.is_unspecified() => exporter
+            .connected
+            .ifindex_for(std::net::IpAddr::V4(nh))
+            .map(|ifindex| (nh, ifindex)),
+        _ => None,
+    };
     let _ = exporter.tx.send(BgpGlobalMsg::Export {
         vrf: exporter.name.clone(),
         prefix,
         attr: attr.clone(),
         label: exporter.label,
+        egress,
     });
 }
 
@@ -938,13 +971,16 @@ impl BgpVrf {
             update_groups: super::super::update_group::empty_map(),
             interface_addrs: InterfaceAddrs::new(),
             source_interfaces: Default::default(),
+            connected_subnets: Default::default(),
             transport_v4: std::collections::BTreeMap::new(),
             transport_v6: std::collections::BTreeMap::new(),
             import_slots: std::collections::BTreeMap::new(),
             import_transport_v4: std::collections::BTreeMap::new(),
+            import_pe_v4: std::collections::BTreeMap::new(),
             import_transport_v6: std::collections::BTreeMap::new(),
             color_policy: Default::default(),
             flex_algo_srv6_routes: Default::default(),
+            flex_algo_routes: Default::default(),
             policy_tx: None,
             policy_rx: policy_chan.rx,
             policy_reply_tx: policy_chan.tx,
@@ -2253,6 +2289,7 @@ impl BgpVrf {
                     tx: self.global_tx.clone(),
                     label: self.label,
                     reexport_imports: self.inter_as_hybrid,
+                    connected: self.connected_subnets.clone(),
                 };
                 let mut top = BgpTop {
                     router_id: &self.router_id,
@@ -2446,12 +2483,30 @@ impl BgpVrf {
         prefix: ipnet::Ipv4Net,
         selected: &[super::super::route::BgpRib],
     ) {
-        let winner_transport = selected
-            .first()
-            .filter(|w| w.vrf_imported)
-            .and_then(|w| self.import_origin_of(w.remote_id))
+        let winner = selected.first().filter(|w| w.vrf_imported);
+        let origin = winner.and_then(|w| self.import_origin_of(w.remote_id));
+        let winner_transport = origin
             .and_then(|(rd, source)| self.import_transport_v4.get(&(prefix, rd, source)))
             .cloned();
+        // Colour steering (SR-MPLS): a winner whose Color binds to a
+        // Flex-Algo rides that algo's path to its egress PE instead of
+        // the algo-0 transport NHT resolved. Only when the underlay
+        // next-hop is resolved at all (non-empty transport).
+        let steered = match (&winner_transport, winner, origin) {
+            (Some(t), Some(w), Some((rd, source))) if !t.is_empty() => self
+                .import_pe_v4
+                .get(&(prefix, rd, source))
+                .and_then(|pe| {
+                    super::super::route::flex_algo_vpn_transport_inner(
+                        &self.color_policy,
+                        &self.flex_algo_routes,
+                        &w.attr,
+                        *pe,
+                    )
+                }),
+            _ => None,
+        };
+        let winner_transport = steered.or(winner_transport);
         match winner_transport {
             Some(t) if !t.is_empty() => {
                 self.transport_v4.insert(prefix, t);
@@ -2501,6 +2556,26 @@ impl BgpVrf {
         let vxlan_vtep = super::super::route::attr_vxlan_vtep(&attr);
         // Rewrite the next-hop to "self" (the VRF's router-id)
         // so CE peers receive a reachable v4 address.
+        // Remember the egress PE before the rewrite below drops it —
+        // colour steering resolves the Flex-Algo transport against it.
+        // SRv6 / VXLAN service routes own their encapsulation and are
+        // not steered here.
+        let pe_v4 = match super::super::nht::bgp_nexthop_ip(&attr) {
+            Some(std::net::IpAddr::V4(a))
+                if label != 0 && vxlan_vtep.is_none() && attr.srv6_l3_sid().is_none() =>
+            {
+                Some(a)
+            }
+            _ => None,
+        };
+        match pe_v4 {
+            Some(a) => {
+                self.import_pe_v4.insert((prefix, rd, source), a);
+            }
+            None => {
+                self.import_pe_v4.remove(&(prefix, rd, source));
+            }
+        }
         attr.nexthop = Some(bgp_packet::BgpNexthop::Ipv4(self.router_id));
         let interned = self.shard.intern(attr);
         // Per-origin-RD candidate identity: a dual-homed prefix
@@ -2632,6 +2707,7 @@ impl BgpVrf {
                 tx: self.global_tx.clone(),
                 label: self.label,
                 reexport_imports: true,
+                connected: self.connected_subnets.clone(),
             };
             match selected.first() {
                 Some(winner) => {
@@ -2689,6 +2765,7 @@ impl BgpVrf {
         // surviving winner's (a dual-homed prefix keeps forwarding on
         // the other PE's tunnel).
         self.import_transport_v4.remove(&(prefix, rd, source));
+        self.import_pe_v4.remove(&(prefix, rd, source));
         self.refresh_import_transport_v4(prefix, &selected);
 
         let mut top = super::super::peer::BgpTop {
@@ -2735,6 +2812,7 @@ impl BgpVrf {
                 tx: self.global_tx.clone(),
                 label: self.label,
                 reexport_imports: true,
+                connected: self.connected_subnets.clone(),
             };
             match selected.first() {
                 Some(winner) => {
@@ -2885,6 +2963,7 @@ impl BgpVrf {
                 tx: self.global_tx.clone(),
                 label: self.label,
                 reexport_imports: true,
+                connected: self.connected_subnets.clone(),
             };
             match selected.first() {
                 Some(winner) => {
@@ -2972,6 +3051,7 @@ impl BgpVrf {
                 tx: self.global_tx.clone(),
                 label: self.label,
                 reexport_imports: true,
+                connected: self.connected_subnets.clone(),
             };
             match selected.first() {
                 Some(winner) => {
@@ -3266,6 +3346,12 @@ impl BgpVrf {
     fn process_rib_msg(&mut self, msg: crate::rib::api::RibRx) {
         use crate::rib::RouteBatch;
         use crate::rib::api::RibRx;
+        match &msg {
+            RibRx::AddrAdd(addr) => self.connected_subnets.record(addr),
+            RibRx::AddrDel(addr) => self.connected_subnets.forget(addr),
+            RibRx::LinkDel(ifindex) => self.connected_subnets.purge_ifindex(*ifindex),
+            _ => {}
+        }
         if self.source_interfaces.rib_event(&msg) {
             self.update_source_resolve_all();
             return;
@@ -3415,6 +3501,7 @@ impl BgpVrf {
             tx: self.global_tx.clone(),
             label: self.label,
             reexport_imports: self.inter_as_hybrid,
+            connected: self.connected_subnets.clone(),
         }
     }
 
@@ -3975,6 +4062,41 @@ impl BgpVrf {
         }
     }
 
+    /// Re-run the FIB install for every prefix whose current winner is an
+    /// imported VPN route, after the colour-steering snapshot changed.
+    /// The winner's transport (Flex-Algo or algo-0) is re-derived from
+    /// the fresh snapshot, then `fib_install_v4` re-programs it.
+    fn resteer_imported_v4(&mut self) {
+        let mut prefixes: Vec<ipnet::Ipv4Net> =
+            self.import_pe_v4.keys().map(|(p, _, _)| *p).collect();
+        prefixes.dedup();
+        for prefix in prefixes {
+            let selected = self.shard.select_best_path(prefix);
+            self.refresh_import_transport_v4(prefix, &selected);
+            let top = super::super::peer::BgpTop {
+                router_id: &self.router_id,
+                srv6_ipv6_export: None,
+                local_rib: &mut self.local_rib,
+                shard: &mut self.shard,
+                tx: &self.tx,
+                rib_client: &self.ctx.rib,
+                attr_store: &mut self.attr_store,
+                update_groups: &mut self.update_groups,
+                interface_addrs: &self.interface_addrs,
+                vrf_export: None,
+                color_policy: Some(&self.color_policy),
+                flex_algo_routes: None,
+                flex_algo_srv6_routes: Some(&self.flex_algo_srv6_routes),
+                vrf_import: None,
+                nexthop_cache: None,
+                vrf_transport_v4: Some(&self.transport_v4),
+                vrf_transport_v6: Some(&self.transport_v6),
+                as_sets_withdraw: true,
+            };
+            super::super::route::fib_install_v4(&top, prefix, &selected);
+        }
+    }
+
     /// Per-task handling of cross-task messages that aren't
     /// `Shutdown`.
     fn process_global_msg(&mut self, msg: BgpVrfMsg) {
@@ -3982,6 +4104,7 @@ impl BgpVrf {
             BgpVrfMsg::ColourSteering {
                 color_policy,
                 srv6_shadow,
+                mpls_shadow,
             } => {
                 // Mirror the global colour-steering state so this VRF's
                 // FIB install can steer imported SRv6 L3VPN routes. No
@@ -3990,6 +4113,12 @@ impl BgpVrf {
                 // routes refresh on the SPF that changed the shadow.
                 self.color_policy = color_policy;
                 self.flex_algo_srv6_routes = srv6_shadow;
+                self.flex_algo_routes = mpls_shadow;
+                // Unlike the SRv6 shadow, re-install now: a per-algo
+                // route that appears after the VPN route was imported
+                // would otherwise leave it on the algo-0 transport until
+                // unrelated churn.
+                self.resteer_imported_v4();
             }
             BgpVrfMsg::Tracing(tracing) => {
                 // Instance-wide tracing config changed. Purely a
@@ -6092,6 +6221,7 @@ mod tests {
             tx,
             label: 42,
             reexport_imports: false,
+            connected: Default::default(),
         };
         let prefix: ipnet::Ipv4Net = "10.0.0.0/24".parse().unwrap();
         let attr = bgp_packet::BgpAttr::default();
@@ -6105,6 +6235,7 @@ mod tests {
                 prefix: p,
                 attr: a,
                 label,
+                ..
             } => {
                 assert_eq!(vrf, "vrf-hook");
                 assert_eq!(p, prefix);
@@ -6123,6 +6254,7 @@ mod tests {
             tx,
             label: 17,
             reexport_imports: false,
+            connected: Default::default(),
         };
         let prefix: ipnet::Ipv4Net = "10.0.0.0/24".parse().unwrap();
 

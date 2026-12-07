@@ -1135,6 +1135,14 @@ pub struct Bgp {
     /// Next-Hop Tracking cache (global instance only). Populated by the
     /// received-route path and updated by `RibRx::NexthopUpdate`.
     pub nexthop_cache: super::nht::NexthopCache,
+    /// Egress of each VRF-exported IPv4 route inside its own VRF (CE
+    /// next-hop + VRF interface), from `BgpGlobalMsg::Export::egress`.
+    /// The transport a sibling VRF on this router installs when it
+    /// imports the route (local intra-router leak).
+    pub local_leak_egress: std::collections::BTreeMap<
+        (bgp_packet::RouteDistinguisher, ipnet::Ipv4Net),
+        crate::rib::nht::ResolvedNexthop,
+    >,
     pub callbacks: HashMap<String, Callback>,
     pub pcallbacks: HashMap<String, PCallback>,
     /// BGP Local RIB (Loc-RIB) for best path selection
@@ -1648,6 +1656,7 @@ impl Bgp {
             ctx,
             rib_rx,
             nexthop_cache: super::nht::NexthopCache::default(),
+            local_leak_egress: std::collections::BTreeMap::new(),
             cm: ConfigChannel::new(),
             show: ShowChannel::new(),
             show_cb: HashMap::new(),
@@ -3427,6 +3436,7 @@ impl Bgp {
         let removed = self
             .shard
             .remove(Some(rd), prefix, 0, super::route::ORIGINATED_PEER);
+        self.local_leak_egress.remove(&(rd, prefix));
 
         // Re-run best-path so any remaining candidate at (rd, prefix)
         // becomes the new selected winner. Pass that result to
@@ -3447,14 +3457,16 @@ impl Bgp {
                 vrf_registry: &self.vrf_registry,
             };
             if let Some(winner) = selected.first() {
+                let (leak_label, leak_transport) =
+                    self.import_label_transport_at(rd, prefix, winner);
                 super::vrf::dispatch_import_v4(
                     &dispatcher,
                     rd,
                     super::vrf::ImportSource::Vpn,
                     prefix,
                     &winner.attr,
-                    0,
-                    &[],
+                    leak_label,
+                    &leak_transport,
                     Some(vrf),
                 );
             } else if let Some(gone) = removed.first() {
@@ -4454,7 +4466,7 @@ impl Bgp {
                 Vec::new()
             };
             for winner in sends {
-                let (label, transport) = self.import_label_transport(winner);
+                let (label, transport) = self.import_label_transport_at(rd, prefix, winner);
                 let _ = handle.inbox.send(super::vrf::msg::BgpVrfMsg::ImportV4 {
                     rd,
                     source,
@@ -4679,6 +4691,28 @@ impl Bgp {
     /// carries: a route a local VRF originated leaks with neither, as the
     /// Export path sends it; a received one carries its label and its
     /// next-hop's transport, as the ingest import does.
+    /// [`Self::import_label_transport`] for the IPv4 row at `(rd,
+    /// prefix)`: a locally-exported winner additionally carries the
+    /// exporting VRF's own egress (`local_leak_egress`), so a sibling
+    /// VRF on this router can forward on it.
+    fn import_label_transport_at(
+        &self,
+        rd: bgp_packet::RouteDistinguisher,
+        prefix: ipnet::Ipv4Net,
+        winner: &super::route::BgpRib,
+    ) -> (u32, Vec<crate::rib::nht::ResolvedNexthop>) {
+        if winner.ident == super::route::ORIGINATED_PEER {
+            let transport = self
+                .local_leak_egress
+                .get(&(rd, prefix))
+                .cloned()
+                .into_iter()
+                .collect();
+            return (0, transport);
+        }
+        self.import_label_transport(winner)
+    }
+
     fn import_label_transport(
         &self,
         winner: &super::route::BgpRib,
@@ -4727,7 +4761,12 @@ impl Bgp {
                     prefix,
                     attr: new.clone(),
                     label: 0,
-                    transport: Vec::new(),
+                    transport: self
+                        .local_leak_egress
+                        .get(&(rd, prefix))
+                        .cloned()
+                        .into_iter()
+                        .collect(),
                 });
             }
         }
@@ -5038,6 +5077,7 @@ impl Bgp {
                 .send(super::vrf::msg::BgpVrfMsg::ColourSteering {
                     color_policy: self.color_policy.clone(),
                     srv6_shadow: self.flex_algo_srv6_routes.clone(),
+                    mpls_shadow: self.flex_algo_routes.clone(),
                 });
         }
     }
@@ -5662,6 +5702,9 @@ impl Bgp {
                         table.remove(&route.prefix);
                     }
                 }
+                // Mirror the updated table to per-VRF tasks for SR-MPLS
+                // L3VPN colour steering.
+                self.broadcast_colour_steering();
             }
             RibRx::FlexAlgoRouteDel { algo, prefix } => {
                 let became_empty = if let Some(table) = self.flex_algo_routes.get_mut(&algo) {
@@ -5673,6 +5716,7 @@ impl Bgp {
                 if became_empty {
                     self.flex_algo_routes.remove(&algo);
                 }
+                self.broadcast_colour_steering();
             }
             RibRx::FlexAlgoSrv6RouteAdd { route } => {
                 self.flex_algo_srv6_routes
@@ -6517,7 +6561,12 @@ impl Bgp {
             NhtDep::V4vpn(rd, p) => {
                 let selected = self.shard.select_best_path_vpn(&rd, p);
                 if let Some(winner) = selected.first() {
-                    let label = winner.label.map(|l| l.label).unwrap_or(0);
+                    // The winner's own transport — not `nh`'s: with two
+                    // paths under one RD, a reroute of the *losing*
+                    // path's next-hop must not overwrite the winner's
+                    // tunnel with the loser's.
+                    let (label, winner_transport) =
+                        self.import_label_transport_at(rd, p, winner);
                     super::vrf::dispatch_import_v4(
                         &dispatcher,
                         rd,
@@ -6525,7 +6574,7 @@ impl Bgp {
                         p,
                         &winner.attr,
                         label,
-                        transport,
+                        &winner_transport,
                         None,
                     );
                 }
@@ -8355,6 +8404,7 @@ impl Bgp {
                 prefix,
                 attr,
                 label,
+                egress,
             } => {
                 let Some(rd) = self.vrfs.get(&vrf).and_then(|cfg| cfg.rd) else {
                     tracing::warn!(
@@ -8364,6 +8414,26 @@ impl Bgp {
                     );
                     return;
                 };
+                // Remember (or forget) where the exporting VRF forwards
+                // this route, for the local intra-router leak below and
+                // for later re-imports.
+                match egress {
+                    Some((addr, ifindex)) => {
+                        self.local_leak_egress.insert(
+                            (rd, prefix),
+                            crate::rib::nht::ResolvedNexthop {
+                                addr: std::net::IpAddr::V4(addr),
+                                ifindex,
+                                labels: Vec::new(),
+                                segs: Vec::new(),
+                                seg_encap: None,
+                            },
+                        );
+                    }
+                    None => {
+                        self.local_leak_egress.remove(&(rd, prefix));
+                    }
+                }
                 let export_rts = self
                     .rib_known_vrfs
                     .get(&vrf)
@@ -8479,17 +8549,21 @@ impl Bgp {
                         rib_known_vrfs: &self.rib_known_vrfs,
                         vrf_registry: &self.vrf_registry,
                     };
+                    // A locally-exported winner carries no label and no
+                    // SR-MPLS transport: the sibling VRF installs it
+                    // straight onto the exporting VRF's egress
+                    // (`local_leak_egress`). A received winner under the
+                    // same RD keeps its label and tunnel.
+                    let (leak_label, leak_transport) =
+                        self.import_label_transport_at(rd, prefix, winner);
                     super::vrf::dispatch_import_v4(
                         &dispatcher,
                         rd,
                         super::vrf::ImportSource::Vpn,
                         prefix,
                         &winner.attr,
-                        0,
-                        // Local VRF-to-VRF leak carries no SR-MPLS
-                        // transport; FIB install for local-leak is out
-                        // of scope (remote-PE import is the gated path).
-                        &[],
+                        leak_label,
+                        &leak_transport,
                         Some(vrf.as_str()),
                     );
                 }

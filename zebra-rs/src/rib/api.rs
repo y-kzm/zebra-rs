@@ -18,6 +18,13 @@ pub struct FlexAlgoNexthop {
     /// segment when forwarding a service route into the Flex-Algo
     /// path.
     pub label: u32,
+    /// True when this next hop is the prefix's own originator (the
+    /// penultimate-hop case). IS-IS installs a pop for the per-algo SID
+    /// there and the originator holds no local entry for its per-algo
+    /// SID, so a service route steered into the algo must NOT push
+    /// `label` on such a next hop — mirroring the implicit-null the
+    /// algo-0 route uses on an adjacency.
+    pub adjacency: bool,
 }
 
 /// Per-algorithm IPv4 route snapshot published from IS-IS (RFC 9350)

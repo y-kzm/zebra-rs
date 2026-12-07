@@ -1810,6 +1810,50 @@ fn sr_policy_steer_srv6_bsid(
     None
 }
 
+/// Per-VRF colour steering for an imported SR-MPLS L3VPN route: when
+/// one of the route's Color extcomms binds to a Flex-Algo whose per-algo
+/// table covers `nh` (the egress PE — the route's next-hop *before* the
+/// VRF import rewrites it to self), return a replacement transport —
+/// that algo's next hop, egress interface and outer label — for
+/// `build_vpn_fib_entry` to stack the service label under. `None` (keep
+/// the NHT-resolved algo-0 transport) when no Color is bound or the algo
+/// has no route to the egress PE. On a penultimate-hop next hop the
+/// outer label is omitted (PHP). Colours are tried in ascending order;
+/// the first one bound to an algo with a covering route wins.
+pub(crate) fn flex_algo_vpn_transport_inner(
+    color_policy: &super::color_policy::ColorPolicy,
+    flex_algo_routes: &std::collections::BTreeMap<
+        u8,
+        prefix_trie::PrefixMap<Ipv4Net, crate::rib::api::FlexAlgoNexthop>,
+    >,
+    attr: &BgpAttr,
+    nh: Ipv4Addr,
+) -> Option<Vec<rib::nht::ResolvedNexthop>> {
+    let host = Ipv4Net::new(nh, 32).ok()?;
+    for color in attr.colors() {
+        let Some(algo) = color_policy.flex_algo_for(color.color) else {
+            continue;
+        };
+        if let Some(table) = flex_algo_routes.get(&algo)
+            && let Some((_, entry)) = table.get_lpm(&host)
+        {
+            let labels = if entry.adjacency {
+                Vec::new()
+            } else {
+                vec![entry.label]
+            };
+            return Some(vec![rib::nht::ResolvedNexthop {
+                addr: IpAddr::V4(entry.addr),
+                ifindex: entry.ifindex,
+                labels,
+                segs: Vec::new(),
+                seg_encap: None,
+            }]);
+        }
+    }
+    None
+}
+
 /// Pure-function inner for `resolve_flex_algo_label` — testable
 /// without a full `BgpTop`. Same algorithm: walk the Color extcomms
 /// in ascending color order, return the first one bound to an algo
@@ -28304,7 +28348,7 @@ mod color_aware_nht_tests {
     use ipnet::Ipv4Net;
     use prefix_trie::PrefixMap;
 
-    use super::resolve_flex_algo_label_inner;
+    use super::{flex_algo_vpn_transport_inner, resolve_flex_algo_label_inner};
     use crate::bgp::color_policy::ColorPolicy;
     use crate::rib::api::FlexAlgoNexthop;
 
@@ -28331,11 +28375,64 @@ mod color_aware_nht_tests {
                 addr: Ipv4Addr::new(10, 0, 0, 1),
                 ifindex: 1,
                 label,
+                adjacency: false,
             },
         );
         let mut map = std::collections::BTreeMap::new();
         map.insert(algo, table);
         map
+    }
+
+    #[test]
+    fn vpn_transport_uses_flex_algo_next_hop_and_label() {
+        let mut cp = ColorPolicy::new();
+        cp.bindings.insert(100, 128);
+        let shadow = shadow_with(128, "10.0.0.5/32", 17128);
+        let attr = attr_with_colors(&[100]);
+        let t = flex_algo_vpn_transport_inner(&cp, &shadow, &attr, "10.0.0.5".parse().unwrap())
+            .expect("bound colour with a covering per-algo route steers");
+        assert_eq!(t.len(), 1);
+        assert_eq!(t[0].addr, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)));
+        assert_eq!(t[0].ifindex, 1);
+        assert_eq!(t[0].labels, vec![17128]);
+        assert!(t[0].segs.is_empty());
+    }
+
+    #[test]
+    fn vpn_transport_omits_label_on_penultimate_hop() {
+        let mut cp = ColorPolicy::new();
+        cp.bindings.insert(100, 128);
+        let mut shadow = shadow_with(128, "10.0.0.5/32", 17128);
+        let prefix: Ipv4Net = "10.0.0.5/32".parse().unwrap();
+        shadow.get_mut(&128).unwrap().insert(
+            prefix,
+            FlexAlgoNexthop {
+                addr: Ipv4Addr::new(10, 0, 0, 1),
+                ifindex: 1,
+                label: 17128,
+                adjacency: true,
+            },
+        );
+        let attr = attr_with_colors(&[100]);
+        let t = flex_algo_vpn_transport_inner(&cp, &shadow, &attr, "10.0.0.5".parse().unwrap())
+            .unwrap();
+        assert!(t[0].labels.is_empty(), "PHP: no outer label toward the SID owner");
+    }
+
+    #[test]
+    fn vpn_transport_none_without_bound_colour_or_route() {
+        let mut cp = ColorPolicy::new();
+        let shadow = shadow_with(128, "10.0.0.5/32", 17128);
+        let nh: Ipv4Addr = "10.0.0.5".parse().unwrap();
+        // No Color on the route.
+        assert!(flex_algo_vpn_transport_inner(&cp, &shadow, &BgpAttr::default(), nh).is_none());
+        // Color present but unbound.
+        let attr = attr_with_colors(&[100]);
+        assert!(flex_algo_vpn_transport_inner(&cp, &shadow, &attr, nh).is_none());
+        // Bound, but the algo has no route to this next hop.
+        cp.bindings.insert(100, 128);
+        let other: Ipv4Addr = "10.9.9.9".parse().unwrap();
+        assert!(flex_algo_vpn_transport_inner(&cp, &shadow, &attr, other).is_none());
     }
 
     #[test]
@@ -28416,6 +28513,7 @@ mod color_aware_nht_tests {
                 addr: Ipv4Addr::new(10, 0, 0, 1),
                 ifindex: 1,
                 label: 17129,
+                adjacency: false,
             },
         );
         shadow.insert(129, algo_129);
@@ -28438,6 +28536,7 @@ mod color_aware_nht_tests {
                 addr: Ipv4Addr::new(10, 0, 0, 1),
                 ifindex: 1,
                 label: 17128,
+                adjacency: false,
             },
         );
         table.insert(
@@ -28446,6 +28545,7 @@ mod color_aware_nht_tests {
                 addr: Ipv4Addr::new(10, 0, 0, 1),
                 ifindex: 1,
                 label: 99999,
+                adjacency: false,
             },
         );
         let mut shadow = std::collections::BTreeMap::new();

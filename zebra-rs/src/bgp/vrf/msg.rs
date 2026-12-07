@@ -286,6 +286,12 @@ pub enum BgpVrfMsg {
     ColourSteering {
         color_policy: crate::bgp::color_policy::ColorPolicy,
         srv6_shadow: crate::bgp::color_policy::FlexAlgoSrv6Shadow,
+        /// Per-algo IPv4 SR-MPLS table (prefix → next hop + outer
+        /// label), for steering imported SR-MPLS L3VPN routes.
+        mpls_shadow: std::collections::BTreeMap<
+            u8,
+            prefix_trie::PrefixMap<ipnet::Ipv4Net, crate::rib::api::FlexAlgoNexthop>,
+        >,
     },
 
     /// Snapshot of the instance-wide `router bgp tracing { … }` config,
@@ -333,6 +339,14 @@ pub enum BgpGlobalMsg {
         prefix: Ipv4Net,
         attr: BgpAttr,
         label: u32,
+        /// Where this VRF forwards the route itself: the next-hop (a
+        /// directly-connected CE) and the VRF interface it sits on.
+        /// The global task hands it to sibling VRFs importing the
+        /// route on this router (local intra-router leak), which
+        /// install `via <addr> dev <ifindex>` — no label, no tunnel.
+        /// `None` when the next-hop is not on a connected subnet of
+        /// this VRF (a self-originated route, a multihop CE).
+        egress: Option<(std::net::Ipv4Addr, u32)>,
     },
 
     /// Inverse of [`Self::Export`]. The global instance withdraws

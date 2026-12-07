@@ -25,7 +25,7 @@ use crate::rib::link::LinkAddr;
 
 /// One connected network, its contributing addresses, and the interface
 /// it lives on.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct SubnetRef {
     /// The interface addresses (with host bits, plus owning ifindex)
     /// that contribute this network. A set, not a counter: the RIB
@@ -43,7 +43,7 @@ struct SubnetRef {
 
 /// Set of directly-connected networks, keyed by network with the exact
 /// contributing addresses tracked per entry.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct ConnectedSubnets {
     nets: BTreeMap<IpNet, SubnetRef>,
 }

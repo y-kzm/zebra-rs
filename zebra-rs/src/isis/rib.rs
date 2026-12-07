@@ -620,6 +620,7 @@ fn make_flex_algo_route(
             addr: *addr,
             ifindex: nhop.ifindex,
             label: outer_label,
+            adjacency: nhop.adjacency,
         })
         .collect();
     if nexthops.is_empty() {
